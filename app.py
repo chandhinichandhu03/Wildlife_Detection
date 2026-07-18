@@ -1,5 +1,5 @@
 import os
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, send_from_directory, send_file, copy_current_request_context
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, send_from_directory, send_file, copy_current_request_context, session
 import base64
 import mimetypes
 from flask_sqlalchemy import SQLAlchemy
@@ -35,6 +35,8 @@ class User(db.Model, UserMixin):
     username = db.Column(db.String(150), unique=True, nullable=False)
     email = db.Column(db.String(150), unique=True, nullable=False)
     password = db.Column(db.String(60), nullable=False)
+    is_mfa_enabled = db.Column(db.Boolean, default=False)
+    mfa_secret = db.Column(db.String(32), nullable=True)
     files = db.relationship('File', backref='owner', lazy=True)
     folders = db.relationship('Folder', backref='owner', lazy=True)
 
@@ -122,16 +124,58 @@ def register():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
+        email = request.form.get('email', '').strip()
+        password = request.form.get('password', '')
         user = User.query.filter_by(email=email).first()
-        if user and bcrypt.check_password_hash(user.password, password):
-            login_user(user)
-            return redirect(url_for('dashboard'))
+        print(f"DEBUG: Login Attempt - Email: '{email}', Password: '{password}'")
+        if user:
+            pw_ok = bcrypt.check_password_hash(user.password, password)
+            print(f"DEBUG: User found! Hash check result: {pw_ok}")
+            if pw_ok:
+                if user.is_mfa_enabled:
+                    session['pre_mfa_user_id'] = user.id
+                    return redirect(url_for('login_2fa'))
+                login_user(user)
+                return redirect(url_for('dashboard'))
         else:
-            flash('Login Unsuccessful. Please check email and password', 'danger')
+            print("DEBUG: User not found in database!")
+        flash('Login Unsuccessful. Please check email and password', 'danger')
     return render_template('login.html', signup=False)
 
+@app.route('/login/2fa', methods=['GET', 'POST'])
+def login_2fa():
+    pre_mfa_user_id = session.get('pre_mfa_user_id')
+    if not pre_mfa_user_id:
+        flash('Please login first.', 'warning')
+        return redirect(url_for('login'))
+        
+    user = User.query.get(pre_mfa_user_id)
+    if not user:
+        return redirect(url_for('login'))
+        
+    if request.method == 'POST':
+        code = request.form.get('code')
+        from utils.totp import verify_totp_token
+        if verify_totp_token(user.mfa_secret, code):
+            session.pop('pre_mfa_user_id', None)
+            login_user(user)
+            
+            # Log audit
+            _, tx_hash_audit = blockchain.log_action("mfa_login", user.email, "MFA Login Verification", "SUCCESS")
+            log_entry = ActivityLog(
+                user_id=user.id,
+                action="mfa_login",
+                filename="MFA Success",
+                file_id=None,
+                blockchain_tx=tx_hash_audit
+            )
+            db.session.add(log_entry)
+            db.session.commit()
+            return redirect(url_for('dashboard'))
+        else:
+            flash('Invalid 2FA code. Please try again.', 'danger')
+            
+    return render_template('login.html', signup=False, mfa_required=True, mfa_secret=user.mfa_secret)
 @app.route('/logout')
 def logout():
     logout_user()
@@ -637,6 +681,93 @@ def chatbot():
             response = "I understand you're asking about '" + message + "'. While I'm primarily focused on SecureVault's blockchain features, I can tell you that this system is designed for maximum data privacy and integrity. Try asking about 'encryption', 'sharing', or 'how the blockchain works'!"
         
     return jsonify({'response': response})
+
+@app.route('/api/mfa/setup', methods=['POST'])
+@login_required
+def mfa_setup():
+    from utils.totp import generate_secret
+    # Generate secret if not already set
+    if not current_user.mfa_secret:
+        current_user.mfa_secret = generate_secret()
+        db.session.commit()
+    
+    secret = current_user.mfa_secret
+    qr_uri = f"otpauth://totp/SecureVault:{current_user.email}?secret={secret}&issuer=SecureVault"
+    return jsonify({
+        'success': True,
+        'secret': secret,
+        'qr_uri': qr_uri
+    })
+
+@app.route('/api/mfa/verify', methods=['POST'])
+@login_required
+def mfa_verify():
+    data = request.json or {}
+    code = data.get('code')
+    
+    from utils.totp import verify_totp_token
+    if verify_totp_token(current_user.mfa_secret, code):
+        current_user.is_mfa_enabled = True
+        
+        # Log audit trail
+        _, tx_hash_audit = blockchain.log_action("mfa_enable", current_user.email, "MFA Enabled", "SUCCESS")
+        log_entry = ActivityLog(
+            user_id=current_user.id,
+            action="mfa_enable",
+            filename="MFA Activation",
+            file_id=None,
+            blockchain_tx=tx_hash_audit
+        )
+        db.session.add(log_entry)
+        db.session.commit()
+        
+        return jsonify({'success': True})
+    
+    return jsonify({'success': False, 'error': 'Invalid verification code. Please try again.'}), 400
+
+@app.route('/api/mfa/disable', methods=['POST'])
+@login_required
+def mfa_disable():
+    data = request.json or {}
+    password = data.get('password')
+    
+    if not password or not bcrypt.check_password_hash(current_user.password, password):
+        return jsonify({'success': False, 'error': 'Incorrect account password'}), 401
+        
+    current_user.is_mfa_enabled = False
+    current_user.mfa_secret = None
+    
+    # Log audit trail
+    _, tx_hash_audit = blockchain.log_action("mfa_disable", current_user.email, "MFA Disabled", "SUCCESS")
+    log_entry = ActivityLog(
+        user_id=current_user.id,
+        action="mfa_disable",
+        filename="MFA Deactivation",
+        file_id=None,
+        blockchain_tx=tx_hash_audit
+    )
+    db.session.add(log_entry)
+    db.session.commit()
+    
+    return jsonify({'success': True})
+
+@app.route('/api/totp-simulator')
+def totp_simulator():
+    secret = request.args.get('secret')
+    if not secret and current_user.is_authenticated:
+        secret = current_user.mfa_secret
+    if not secret:
+        # Default fallback demo secret
+        secret = "JBSWY3DPEHPK3PXP"
+        
+    from utils.totp import get_totp_token
+    import time
+    token = get_totp_token(secret)
+    time_left = 30 - (int(time.time()) % 30)
+    return jsonify({
+        'token': token,
+        'time_left': time_left
+    })
 
 @app.route('/autocomplete')
 @login_required

@@ -85,3 +85,12 @@ Use the following credentials to access the demo user account:
    - User requests download.
    - System verifies file password.
    - System decrypts file in memory and serves the original stream.
+
+
+
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+python seed_db.py
+python app.py
+   Open `http://127.0.0.1:5001`
